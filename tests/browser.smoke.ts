@@ -126,6 +126,7 @@ test('Thames is a single decorative stroke that follows the map without taking b
     await button(page, 'Reset map view')[input]();
     await setMode(page, 'find', input);
     await start(page, input);
+    await findPrompt(page, second[0][1]);
     const find = await inspect();
     assert.equal(find.path, initial.path);
     assert.equal(find.pointerEvents, 'none');
