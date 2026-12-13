@@ -1,0 +1,480 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import type { Locator, Page } from 'playwright-core';
+import { createEmptyCard, fsrs, Rating } from 'ts-fsrs';
+import {
+  answer, button, confirm, expectMode, feedback, findPrompt, focused, heading, highlight, hit,
+  link, mapCodes, noMapLabels, open, paint, paints, phone, pick, pinchOut, recall,
+  saved, setMode, setup, stage, start, stored, suggestions, svg, teardown, today, typeAnswer,
+  visible, zoomScale,
+} from './boroughs-browser.fixture.ts';
+
+// Expected catalogue order with Math.random() = 0, not imported from the app.
+const first = [
+  ['barking-and-dagenham', 'Barking and Dagenham'], ['barnet', 'Barnet'], ['bexley', 'Bexley'],
+  ['brent', 'Brent'], ['bromley', 'Bromley'],
+] as const;
+const second = [
+  ['camden', 'Camden'], ['city-of-london', 'City of London'], ['croydon', 'Croydon'],
+  ['ealing', 'Ealing'], ['enfield', 'Enfield'],
+] as const;
+const codes = (batch: readonly (readonly [string, string])[]) => batch.map(([code]) => code);
+const firstCodes = codes(first);
+const secondCodes = codes(second);
+const next = (page: Page) => button(page, 'Next');
+const advance = (page: Page) => page.keyboard.press('Enter');
+
+async function selectedOption(input: Locator, list: Locator, index: number) {
+  const option = list.getByRole('option').nth(index);
+  assert.equal(await list.getByRole('option', { selected: true }).count(), 1);
+  assert.equal(await option.getAttribute('aria-selected'), 'true');
+  const id = await option.getAttribute('id');
+  assert.ok(id?.trim());
+  assert.equal(await input.getAttribute('aria-activedescendant'), id);
+}
+
+async function noSelection(page: Page) {
+  const control = confirm(page);
+  if (await control.isVisible()) assert.ok(await control.isDisabled(), 'Confirm must not be usable before a pick');
+  assert.equal(await next(page).count(), 0, 'No feedback before a confirmed pick');
+}
+
+async function canConfirm(page: Page) {
+  const control = confirm(page);
+  await visible(control, 'A map pick must offer Confirm without grading the answer');
+  assert.ok(await control.isEnabled(), 'Confirm must become enabled after a pick');
+  return control;
+}
+
+const row = (table: Locator, name: string) => table.getByRole('row').filter({
+  has: table.page().getByRole('rowheader', { name, exact: true }),
+});
+
+test.before(setup);
+test.after(teardown);
+
+test('Boroughs contract: Borough map with 33 distinct areas and no answer labels', async t => {
+  const page = await open(t);
+  await visible(svg(page), 'Practice must expose the accessible Borough map');
+  await visible(link(page, 'Practice'), 'Missing Practice navigation');
+  await visible(link(page, 'Stats'), 'Missing Stats navigation');
+  await expectMode(page, 'name');
+  assert.doesNotMatch(await page.locator('body').innerText(), /\bcount(?:y|ies)\b/i);
+  const allCodes = await mapCodes(page);
+  assert.equal(allCodes.length, 33);
+  assert.equal(new Set(allCodes).size, 33);
+  for (const code of [...firstCodes, ...secondCodes, 'westminster']) assert.ok(allCodes.includes(code), `Missing map path: ${code}`);
+  await noMapLabels(page, allCodes);
+  const neutral = await paints(page);
+  assert.deepEqual([await stored(page, 'name'), await stored(page, 'find')], [null, null]);
+
+  await start(page);
+  await recall(page);
+  await stage(page, 5).waitFor();
+  await heading(page, 'Which borough is highlighted?').waitFor({ state: 'attached' });
+  await noMapLabels(page, allCodes);
+  const current = await paints(page);
+  assert.deepEqual(allCodes.filter(code => current[code] !== neutral[code]), [firstCodes[0]]);
+  assert.equal(await page.getByText(first[0][1]).count(), 0, 'Name it must not print its answer');
+  const progress = await saved(page, 'name');
+  assert.deepEqual(Object.keys(progress.cards), firstCodes);
+  assert.deepEqual(progress.reviewLog, [], 'Enrolling five boroughs must not record a guess');
+  assert.equal(await stored(page, 'find'), null);
+});
+
+test('Name it keyboard: partial answer, arrow override, Escape and fresh Enter to advance', async t => {
+  const page = await open(t);
+  await start(page);
+  const input = await recall(page);
+  await input.fill('Barking and Dag');
+  const list = suggestions(page);
+  await visible(list, 'A partial borough name must open the suggestions list');
+  assert.deepEqual(await list.getByRole('option').allTextContents(), [first[0][1]]);
+  assert.equal(await input.getAttribute('aria-activedescendant'), null);
+  await advance(page);
+  await feedback(page, 'Correct', first[0][1]);
+  await advance(page);
+
+  await recall(page);
+  const before = await stored(page, 'name');
+  await input.fill('Bar');
+  await visible(list, 'An ambiguous prefix must show matching boroughs');
+  assert.deepEqual(await list.getByRole('option').allTextContents(), [first[0][1], first[1][1]]);
+  const listId = await list.getAttribute('id');
+  assert.ok(listId?.trim());
+  assert.equal(await input.getAttribute('aria-controls'), listId);
+  assert.equal(await input.getAttribute('aria-expanded'), 'true');
+  assert.equal(await input.getAttribute('aria-autocomplete'), 'list');
+  await selectedOption(input, list, 0);
+  await page.keyboard.press('ArrowDown');
+  await selectedOption(input, list, 1);
+  await page.keyboard.press('ArrowUp');
+  await selectedOption(input, list, 0);
+  await page.keyboard.press('Escape');
+  assert.equal(await input.getAttribute('aria-expanded'), 'false');
+  assert.equal(await input.getAttribute('aria-activedescendant'), null);
+  assert.equal(await list.isVisible(), false);
+  await advance(page);
+  assert.equal(await input.getAttribute('aria-invalid'), 'true');
+  assert.equal(await stored(page, 'name'), before, 'Enter on a dismissed ambiguous prefix must not grade');
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('ArrowDown');
+  await selectedOption(input, list, 0);
+  await page.keyboard.press('ArrowDown');
+  await selectedOption(input, list, 1);
+  await focused(input);
+  await page.keyboard.down('Enter');
+  try {
+    await feedback(page, 'Correct', first[1][1]);
+    const graded = await stored(page, 'name');
+    await page.keyboard.down('Enter');
+    await feedback(page, 'Correct', first[1][1]);
+    assert.equal(await stored(page, 'name'), graded, 'A held Enter must not submit or advance again');
+  } finally { await page.keyboard.up('Enter'); }
+  assert.equal((await saved(page, 'name')).reviewLog.length, 2);
+  await advance(page);
+  await recall(page);
+  await stage(page, 3).waitFor();
+  await highlight(page, 'target', first[2][0]);
+});
+
+test('a different draw randomizes learning without sacrificing unseen priority in the reverse direction', async t => {
+  const page = await open(t, { draw: 0.5 });
+  await setMode(page, 'find');
+  await start(page);
+  await stage(page, 5).waitFor();
+  const find = Object.keys((await saved(page, 'find')).cards);
+  assert.equal(find.length, 5);
+  assert.notDeepEqual(find, firstCodes, 'A different draw must not reproduce catalogue order');
+  const findBytes = await stored(page, 'find');
+  await setMode(page, 'name');
+  await start(page);
+  await recall(page);
+  const name = Object.keys((await saved(page, 'name')).cards);
+  assert.equal(name.length, 5);
+  assert.equal(new Set([...find, ...name]).size, 10, 'Name it must prefer boroughs not yet enrolled in Find it');
+  await highlight(page, 'target', name[0]);
+  assert.equal(await stored(page, 'find'), findBytes);
+});
+
+test('switching and reload preserve independent progress and prefer unseen boroughs', async t => {
+  const page = await open(t);
+  await start(page);
+  const input = await recall(page);
+  const enrolled = await stored(page, 'name');
+  await input.fill('Barking and Dag');
+  await page.reload();
+  await recall(page);
+  await stage(page, 5).waitFor();
+  await highlight(page, 'target', first[0][0]);
+  assert.equal(await stored(page, 'name'), enrolled, 'Reloading a draft must not re-enrol or grade');
+  await typeAnswer(page, first[0][1]);
+  await feedback(page, 'Correct', first[0][1]);
+  const nameBytes = await stored(page, 'name');
+  assert.notEqual(nameBytes, enrolled);
+  assert.equal((await saved(page, 'name')).cards[first[0][0]].due, '2026-05-05T12:00:00.000Z');
+
+  await setMode(page, 'find');
+  assert.equal(await stored(page, 'find'), null);
+  await start(page);
+  await findPrompt(page, second[0][1]);
+  await stage(page, 5).waitFor();
+  assert.deepEqual(Object.keys((await saved(page, 'find')).cards), secondCodes, 'Defer all Name cards, including enrolled cards that have not yet been graded');
+  await pick(page, second[0][0]);
+  await (await canConfirm(page)).click();
+  await feedback(page, 'Correct', second[0][1]);
+  const findBytes = await stored(page, 'find');
+  assert.equal(await stored(page, 'name'), nameBytes);
+  assert.deepEqual((await saved(page, 'find')).reviewLog, [today.instant]);
+  assert.equal((await saved(page, 'find')).cards[second[0][0]].due, '2026-05-05T12:00:00.000Z');
+
+  await page.reload(); // Reload directly from feedback, without Next.
+  await findPrompt(page, second[1][1]);
+  await expectMode(page, 'find');
+  await stage(page, 4).waitFor();
+  await noSelection(page);
+  assert.deepEqual([await stored(page, 'name'), await stored(page, 'find')], [nameBytes, findBytes]);
+  await setMode(page, 'name');
+  await recall(page);
+  await stage(page, 4).waitFor();
+  await highlight(page, 'target', first[1][0]);
+  await typeAnswer(page, first[1][1]);
+  await feedback(page, 'Correct', first[1][1]);
+  assert.equal(await stored(page, 'find'), findBytes, 'Grading Name it must not write Find it progress');
+});
+
+test('Find it defers grading and answer reveal until Confirm, using the latest pick', async t => {
+  const page = await open(t);
+  await setMode(page, 'find');
+  const neutral = await paints(page);
+  await start(page);
+  const [target, name] = first[0];
+  await findPrompt(page, name);
+  const allCodes = await mapCodes(page);
+  await noMapLabels(page, allCodes);
+  assert.deepEqual(await paints(page), neutral, 'Find it must not mark the target before a pick');
+  await noSelection(page);
+  const before = await stored(page, 'find');
+  assert.deepEqual(Object.keys((await saved(page, 'find')).cards), firstCodes);
+
+  await pick(page, 'westminster');
+  await findPrompt(page, name);
+  await canConfirm(page);
+  assert.equal(await next(page).count(), 0);
+  assert.equal(await stored(page, 'find'), before, 'Picking the wrong borough must not grade');
+  assert.equal(await paint(page, target), neutral[target], 'A wrong preview must not reveal the correct shape');
+  await noMapLabels(page, [target]);
+
+  await pick(page, target);
+  await findPrompt(page, name);
+  assert.equal(await stored(page, 'find'), before, 'Repicking the right borough must not grade either');
+  assert.equal(await next(page).count(), 0);
+  await (await canConfirm(page)).click();
+  await feedback(page, 'Correct', name);
+  await highlight(page, 'target', target);
+  let progress = await saved(page, 'find');
+  assert.deepEqual(progress.reviewLog, [today.instant]);
+  assert.equal(progress.cards[target].reps, 1);
+
+  await advance(page);
+  const [nextTarget, nextName] = first[1];
+  await findPrompt(page, nextName);
+  await noSelection(page);
+  await page.mouse.move(0, 0);
+  assert.deepEqual(await paints(page), neutral, 'The next prompt must clear selection and reveal styles');
+  const after = await stored(page, 'find');
+  await pick(page, 'westminster');
+  await findPrompt(page, nextName);
+  assert.equal(await stored(page, 'find'), after);
+  await (await canConfirm(page)).click();
+  const wrong = await feedback(page, 'Not quite', nextName);
+  assert.match(await wrong.innerText(), /Westminster/);
+  await highlight(page, 'target', nextTarget);
+  await highlight(page, 'guess', 'westminster');
+  assert.notEqual(await paint(page, nextTarget), await paint(page, 'westminster'));
+  progress = await saved(page, 'find');
+  assert.deepEqual(progress.reviewLog, [today.instant, today.instant]);
+  assert.equal(progress.cards[nextTarget].reps, 1);
+  assert.equal(progress.cards[nextTarget].due, '2026-05-03T12:10:00.000Z');
+  assert.equal(await stored(page, 'name'), null);
+});
+
+test('a miss is not shown early, even after reload, and the due correction counts as a grade', async t => {
+  const page = await open(t);
+  await start(page);
+  const [missCode, missName] = first[0];
+  await recall(page);
+  await typeAnswer(page, 'Westminster');
+  await feedback(page, 'Not quite', missName);
+  const missed = (await saved(page, 'name')).cards[missCode];
+  const due = '2026-05-03T12:10:00.000Z';
+  assert.equal(missed.due, due);
+  assert.equal(missed.reps, 1);
+  await advance(page);
+  for (const [code, name] of first.slice(1)) {
+    await recall(page);
+    await highlight(page, 'target', code);
+    await typeAnswer(page, name);
+    await feedback(page, 'Correct', name);
+    await advance(page);
+  }
+  await heading(page, 'No reviews due').waitFor({ state: 'attached' });
+  const completed = await saved(page, 'name');
+  assert.deepEqual(completed.cards[missCode], missed);
+  assert.deepEqual(completed.reviewLog, Array(5).fill(today.instant));
+  assert.equal(await answer(page).count(), 0);
+  const before = await stored(page, 'name');
+  await page.clock.setFixedTime(new Date('2026-05-03T12:09:59.999Z'));
+  await page.reload();
+  await heading(page, 'No reviews due').waitFor({ state: 'attached' });
+  assert.equal(await page.locator('.idle-detail time').getAttribute('datetime'), due);
+  assert.equal(await stored(page, 'name'), before);
+  await page.clock.setFixedTime(new Date(due));
+  await page.reload();
+  await page.getByText('Review · 1 due', { exact: true }).waitFor();
+  await highlight(page, 'target', missCode);
+  assert.equal(await stored(page, 'name'), before, 'Becoming due alone must not write progress');
+  await typeAnswer(page, missName);
+  await feedback(page, 'Correct', missName);
+  const reviewed = await saved(page, 'name');
+  assert.equal(reviewed.cards[missCode].due, '2026-05-04T12:10:00.000Z');
+  assert.equal(reviewed.cards[missCode].reps, 2);
+  assert.deepEqual(reviewed.reviewLog, [...completed.reviewLog, due]);
+  assert.equal(await stored(page, 'find'), null);
+});
+
+test('legacy queued cards wait for their saved due time and join the normal Review pool', async t => {
+  const page = await open(t);
+  const oldScheduler = fsrs({ enable_fuzz: false });
+  const previous = new Date(today.instant);
+  const legacy = oldScheduler.next(createEmptyCard(previous), previous, Rating.Good).card;
+  const raw = JSON.stringify({
+    version: 1,
+    cards: { camden: legacy, barnet: legacy },
+    reviewLog: [today.instant, today.instant],
+    reviewCountries: { 0: 'camden', 1: 'barnet' },
+    retryQueue: ['camden'],
+  }, null, 2);
+  await page.evaluate(bytes => localStorage.setItem('borough-trainer:progress:v1:name', bytes), raw);
+  await page.clock.setFixedTime(new Date(+legacy.due - 1));
+  await page.reload();
+  await heading(page, 'No reviews due').waitFor({ state: 'attached' });
+  assert.equal(await answer(page).count(), 0);
+  assert.equal(await stored(page, 'name'), raw);
+
+  await page.clock.setFixedTime(legacy.due);
+  await page.reload();
+  await page.getByText('Review · 2 due', { exact: true }).waitFor();
+  await highlight(page, 'target', 'camden');
+  assert.equal(await stored(page, 'name'), raw);
+  await button(page, 'Don’t know').click();
+  await heading(page, 'Skipped: Camden').waitFor();
+  const skipped = await saved(page, 'name');
+  assert.equal(skipped.cards.camden.due, '2026-05-03T12:20:00.000Z');
+  assert.equal(skipped.cards.camden.reps, 2);
+  assert.deepEqual(skipped.cards.barnet, JSON.parse(JSON.stringify(legacy)));
+  assert.deepEqual(skipped.reviewLog, [today.instant, today.instant, legacy.due.toISOString()]);
+  const bytes = await stored(page, 'name');
+  await page.reload();
+  await page.getByText('Review · 1 due', { exact: true }).waitFor();
+  await highlight(page, 'target', 'barnet');
+  assert.equal(await stored(page, 'name'), bytes);
+});
+
+test('wheel zoom while pressing a borough does not select on release', async t => {
+  const page = await open(t);
+  await setMode(page, 'find');
+  await start(page);
+  await findPrompt(page, first[0][1]);
+  const code = 'barnet';
+  const { x, y } = await hit(page, code);
+  const scale = await zoomScale(page, code);
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.wheel(0, -120);
+  await page.waitForFunction(({ code, scale }) =>
+    (document.querySelector<SVGPathElement>(`path[data-code="${code}"]`)?.getScreenCTM()?.a ?? 0) > scale, { code, scale });
+  await page.mouse.up();
+  assert.equal(await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.getAttribute('data-code'), { x, y }), code);
+  await noSelection(page);
+  await page.mouse.click(x, y);
+  await canConfirm(page);
+});
+
+test('a double-click on Cancel cannot skip the question', async t => {
+  const page = await open(t);
+  await setMode(page, 'find');
+  await start(page);
+  await findPrompt(page, first[0][1]);
+  const before = await stored(page, 'find');
+  await pick(page, 'westminster');
+  const cancel = await button(page, 'Cancel').boundingBox();
+  assert.ok(cancel);
+  const x = Math.ceil(cancel.x) + 1, y = Math.round(cancel.y + cancel.height / 2);
+  await page.mouse.click(x, y);
+  const skip = button(page, 'Don’t know');
+  assert.ok(await skip.evaluate((el, pt) => document.elementFromPoint(pt.x, pt.y) === el, { x, y }));
+  await page.mouse.down({ clickCount: 2 });
+  await page.mouse.up({ clickCount: 2 });
+  await page.reload();
+  assert.equal(await stored(page, 'find'), before);
+  await findPrompt(page, first[0][1]);
+  await skip.click();
+  await next(page).waitFor();
+  assert.equal((await saved(page, 'find')).reviewLog.length, 1);
+});
+
+test('phone: native pinch zoom is not a pick; City of London tap waits for Confirm', async t => {
+  const page = await open(t, { context: phone });
+  // Enrol the first five in Name it so Find it reaches the City via real UI, not seeded cards.
+  await start(page, 'tap');
+  await recall(page);
+  await setMode(page, 'find', 'tap');
+  await start(page, 'tap');
+  await findPrompt(page, second[0][1]);
+  await pick(page, second[0][0], 'tap');
+  await findPrompt(page, second[0][1]);
+  await (await canConfirm(page)).tap();
+  await feedback(page, 'Correct', second[0][1]);
+  // Confirm and Next overlap. Tap away from Confirm's centre so Chrome sends
+  // a new gesture rather than the second half of a double-tap (detail = 2).
+  await next(page).tap({ position: { x: 14, y: 22 } });
+
+  const [code, name] = second[1];
+  await findPrompt(page, name);
+  await noSelection(page);
+  const before = await stored(page, 'find');
+  const fit = await zoomScale(page, code);
+  await pinchOut(page, code);
+  const zoomed = await zoomScale(page, code);
+  assert.ok(zoomed > fit * 1.15, 'A native two-finger gesture must magnify the map geometry');
+  await findPrompt(page, name);
+  await noSelection(page);
+  assert.equal(await stored(page, 'find'), before, 'A pinch ending on the map must not select or grade');
+  await button(page, 'Reset map view').tap();
+  assert.ok(Math.abs((await zoomScale(page, code)) / fit - 1) < 0.001, 'Reset should restore the full-map scale');
+  await button(page, 'Zoom in').tap();
+  assert.ok((await zoomScale(page, code)) > fit * 1.05, 'Touch zoom button must change the SVG projection');
+  await pick(page, code, 'tap');
+  await findPrompt(page, name);
+  assert.equal(await stored(page, 'find'), before, 'A native tap alone must not grade');
+  await (await canConfirm(page)).tap();
+  await feedback(page, 'Correct', name);
+  const progress = await saved(page, 'find');
+  assert.deepEqual(progress.reviewLog, [today.instant, today.instant]);
+  assert.equal(progress.cards[code].reps, 1);
+  // Confirm and Next overlap. Tap away from Confirm's centre so Chrome sends
+  // a new gesture rather than the second half of a double-tap (detail = 2).
+  await next(page).tap({ position: { x: 14, y: 22 } });
+  await findPrompt(page, second[2][1]);
+  await noSelection(page);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), phone.viewport.width);
+});
+
+test('Stats shows 33 boroughs and actual attempts only in the mode that earned them', async t => {
+  const page = await open(t);
+  await start(page);
+  await recall(page);
+  await typeAnswer(page, first[0][1]);
+  await feedback(page, 'Correct', first[0][1]);
+  const progress = await saved(page, 'name');
+  const nameBytes = await stored(page, 'name');
+  const stats = link(page, 'Stats');
+  await stats.click();
+  const title = heading(page, 'Stats');
+  await title.waitFor();
+  await focused(title);
+  assert.equal(await stats.getAttribute('aria-current'), 'page');
+  const table = page.getByRole('table', { name: 'Boroughs', exact: true });
+  await visible(table, 'Stats must show its accessible Boroughs table');
+  await table.getByRole('columnheader', { name: 'Borough', exact: true }).waitFor();
+  const names = await table.getByRole('rowheader').allTextContents();
+  assert.equal(names.length, 33);
+  assert.equal(new Set(names).size, 33);
+  assert.ok(names.includes('Westminster') && names.includes('City of London'));
+  const learned = row(table, first[0][1]);
+  assert.equal(await learned.locator('.stats-status').textContent(), 'Learning');
+  assert.equal(await learned.locator('time').getAttribute('datetime'), progress.cards[first[0][0]].due);
+  const unstarted = row(table, 'Westminster');
+  assert.match(await unstarted.innerText(), /Not started/i);
+  assert.equal(await unstarted.locator('time').count(), 0);
+  const completed = page.getByRole('grid', { name: 'Completed reviews', exact: true });
+  const tile = completed.locator(`button[data-date="${today.day}"]`);
+  await tile.waitFor();
+  assert.match(await tile.getAttribute('aria-label') ?? '', /\b1 attempt\b/i);
+
+  await setMode(page, 'find');
+  await title.waitFor();
+  assert.match(await learned.innerText(), /Not started/i);
+  assert.equal(await completed.count(), 0, 'Name it attempts must not appear in untouched Find it Stats');
+  const response = await page.reload(); // The production host must also serve the Stats route directly.
+  assert.ok(response?.ok(), `Stats reload failed with HTTP ${response?.status()}`);
+  await title.waitFor();
+  await expectMode(page, 'find');
+  await setMode(page, 'name');
+  assert.equal(await learned.locator('.stats-status').textContent(), 'Learning');
+  assert.deepEqual([await stored(page, 'name'), await stored(page, 'find')], [nameBytes, null], 'Stats navigation must not write progress');
+  await link(page, 'Practice').click();
+  await recall(page);
+  await highlight(page, 'target', first[1][0]);
+});
