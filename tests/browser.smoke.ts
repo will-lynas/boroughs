@@ -46,6 +46,15 @@ async function canConfirm(page: Page) {
   return control;
 }
 
+async function confirmPoint(page: Page) {
+  return (await canConfirm(page)).evaluate(el => {
+    const { x, y, height } = el.getBoundingClientRect();
+    const point = { x: Math.ceil(x) + 16, y: Math.round(y + height / 2) };
+    if (document.elementFromPoint(point.x, point.y) !== el) throw new Error('Expected to hit Confirm');
+    return point;
+  });
+}
+
 const row = (table: Locator, name: string) => table.getByRole('row').filter({
   has: table.page().getByRole('rowheader', { name, exact: true }),
 });
@@ -229,8 +238,13 @@ test('Find it defers grading and answer reveal until Confirm, using the latest p
   await findPrompt(page, name);
   assert.equal(await stored(page, 'find'), before, 'Repicking the right borough must not grade either');
   assert.equal(await next(page).count(), 0);
-  await (await canConfirm(page)).click();
-  await feedback(page, 'Correct', name);
+  await focused(svg(page));
+  await page.keyboard.down('Enter');
+  try {
+    await feedback(page, 'Correct', name);
+    await page.keyboard.down('Enter');
+    assert.ok(await next(page).isVisible(), 'Held Enter must not activate Next after focus moves to it');
+  } finally { await page.keyboard.up('Enter'); }
   await highlight(page, 'target', target);
   let progress = await saved(page, 'find');
   assert.deepEqual(progress.reviewLog, [today.instant]);
@@ -384,6 +398,112 @@ test('a double-click on Cancel cannot skip the question', async t => {
   assert.equal((await saved(page, 'find')).reviewLog.length, 1);
 });
 
+for (const input of ['mouse', 'touch'] as const) {
+  test(`Find it: rapid same-position ${input} activation advances from Confirm to Next`, async t => {
+    const touch = input === 'touch';
+    const gesture = touch ? 'tap' : 'click';
+    const page = await open(t, { context: touch ? phone : undefined });
+    await setMode(page, 'find', gesture);
+    await start(page, gesture);
+    const [target, name] = first[0];
+    const [, nextName] = first[1];
+    await findPrompt(page, name);
+    await pick(page, target, gesture);
+    const point = await confirmPoint(page);
+    await page.evaluate(() => {
+      const data = document.documentElement.dataset;
+      data.actionClicks = '';
+      data.gradeIntents = '0';
+      data.gradeWrites = '0';
+      const setItem = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (key, value) {
+        if (key.startsWith('borough-trainer:pending:')) data.gradeIntents = String(Number(data.gradeIntents) + 1);
+        if (key === 'borough-trainer:progress:v1:find') data.gradeWrites = String(Number(data.gradeWrites) + 1);
+        setItem.call(this, key, value);
+      };
+      document.addEventListener('click', event => {
+        if (event.isTrusted && event.target instanceof HTMLButtonElement) {
+          data.actionClicks += `${event.target.textContent}:${event.detail};`;
+        }
+      }, true);
+    });
+    const activate = async (clickCount: number) => {
+      if (touch) await page.touchscreen.tap(point.x, point.y);
+      else {
+        if (clickCount === 1) await page.mouse.move(point.x, point.y);
+        await page.mouse.down({ clickCount });
+        await page.mouse.up({ clickCount });
+      }
+    };
+    const hitLabel = () => page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.closest('button')?.textContent, point);
+    const html = page.locator('html');
+
+    await activate(1);
+    await page.waitForFunction(() => document.querySelector('#trainer')?.getAttribute('data-screen') === 'feedback');
+    assert.equal(await hitLabel(), 'Next', 'Next must replace Confirm under the same point');
+    await activate(2);
+    const clicks = await html.getAttribute('data-action-clicks');
+    t.diagnostic(`Trusted click sequence: ${clicks}`);
+    assert.equal(clicks, 'Confirm:1;Next:2;');
+    assert.equal(await hitLabel(), 'Don’t know', 'The second click must advance immediately to the next question');
+    await activate(3);
+    const trailing = await html.getAttribute('data-action-clicks');
+    t.diagnostic(`Trusted click sequence after trailing activation: ${trailing}`);
+    assert.equal(trailing, 'Confirm:1;Next:2;Don’t know:3;');
+    await page.evaluate(() => navigator.locks.request('borough-trainer:progress:v1:find', () => undefined));
+    await findPrompt(page, nextName);
+    await noSelection(page);
+    assert.equal(await html.getAttribute('data-grade-intents'), '1');
+    assert.equal(await html.getAttribute('data-grade-writes'), '1');
+    const graded = await stored(page, 'find');
+    const progress = await saved(page, 'find');
+    assert.deepEqual(progress.reviewLog, [today.instant]);
+    assert.equal(progress.cards[target].reps, 1);
+    assert.equal(progress.cards[first[1][0]].reps, 0);
+    await page.reload();
+    await findPrompt(page, nextName);
+    await noSelection(page);
+    assert.equal(await stored(page, 'find'), graded);
+  });
+}
+
+test('Find it: a pending save ignores duplicate Confirm and a press begun on Confirm cannot activate Next', async t => {
+  const page = await open(t);
+  await setMode(page, 'find');
+  await start(page);
+  const [target, name] = first[0];
+  await findPrompt(page, name);
+  const initial = await stored(page, 'find');
+  await pick(page, target);
+  const point = await confirmPoint(page);
+  await page.evaluate(() => new Promise<void>(acquired => {
+    void navigator.locks.request('borough-trainer:progress:v1:find', () => new Promise<void>(release => {
+      document.addEventListener('release-test-save-lock', () => release(), { once: true });
+      acquired();
+    }));
+  }));
+  try {
+    await page.mouse.click(point.x, point.y);
+    await page.mouse.click(point.x, point.y);
+    assert.equal(await stored(page, 'find'), initial, 'The held lock blocks the durable write');
+    assert.equal(await next(page).count(), 0, 'Next must not exist before the save completes');
+    assert.equal(await page.evaluate(() => Object.keys(localStorage)
+      .filter(key => key.startsWith('borough-trainer:pending:')).length), 1, 'Only one save may start');
+    await page.mouse.down();
+  } finally {
+    await page.evaluate(() => document.dispatchEvent(new Event('release-test-save-lock')));
+  }
+  await feedback(page, 'Correct', name);
+  assert.ok(await next(page).evaluate((el, { x, y }) => document.elementFromPoint(x, y) === el, point));
+  await page.mouse.up();
+  assert.ok(await next(page).isVisible(), 'Releasing a press begun on Confirm must not activate Next');
+  const graded = await stored(page, 'find');
+  assert.deepEqual((await saved(page, 'find')).reviewLog, [today.instant]);
+  await page.mouse.click(point.x, point.y);
+  await findPrompt(page, first[1][1]);
+  assert.equal(await stored(page, 'find'), graded);
+});
+
 test('phone: native pinch zoom is not a pick; City of London tap waits for Confirm', async t => {
   const page = await open(t, { context: phone });
   // Enrol the first five in Name it so Find it reaches the City via real UI, not seeded cards.
@@ -396,9 +516,7 @@ test('phone: native pinch zoom is not a pick; City of London tap waits for Confi
   await findPrompt(page, second[0][1]);
   await (await canConfirm(page)).tap();
   await feedback(page, 'Correct', second[0][1]);
-  // Confirm and Next overlap. Tap away from Confirm's centre so Chrome sends
-  // a new gesture rather than the second half of a double-tap (detail = 2).
-  await next(page).tap({ position: { x: 14, y: 22 } });
+  await next(page).tap();
 
   const [code, name] = second[1];
   await findPrompt(page, name);
@@ -423,9 +541,7 @@ test('phone: native pinch zoom is not a pick; City of London tap waits for Confi
   const progress = await saved(page, 'find');
   assert.deepEqual(progress.reviewLog, [today.instant, today.instant]);
   assert.equal(progress.cards[code].reps, 1);
-  // Confirm and Next overlap. Tap away from Confirm's centre so Chrome sends
-  // a new gesture rather than the second half of a double-tap (detail = 2).
-  await next(page).tap({ position: { x: 14, y: 22 } });
+  await next(page).tap();
   await findPrompt(page, second[2][1]);
   await noSelection(page);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), phone.viewport.width);
