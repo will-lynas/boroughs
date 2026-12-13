@@ -322,6 +322,15 @@ export function addFive(state: Progress, orderedCodes: Iterable<string>, now = n
   return cards.size === startingSize ? state : { ...state, cards: Object.fromEntries(cards) };
 }
 
+export function endNewBatch(state: Progress, allowed: AllowedCodes): Progress {
+  // Enrolment stores all five cards at once; there is only one unfinished
+  // batch in a mode. Keep anything already graded, including learning misses.
+  const entries = Object.entries(state.cards);
+  const retained = entries.filter(([code, card]) =>
+    !allowed.has(code) || card?.state !== State.New || !!card.last_review);
+  return retained.length === entries.length ? state : { ...state, cards: Object.fromEntries(retained) };
+}
+
 export function recordAttempt(state: Progress, code: string, correct: boolean, now = new Date()): Progress {
   if (!Object.hasOwn(state.cards, code)) return state;
   const current = state.cards[code];

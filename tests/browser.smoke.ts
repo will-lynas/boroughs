@@ -91,6 +91,93 @@ test('Boroughs contract: Borough map with 33 distinct areas and no answer labels
   assert.equal(await stored(page, 'find'), null);
 });
 
+test('Name it: Give up for now on feedback keeps grades and returns untouched boroughs to Learn more', async t => {
+  const page = await open(t);
+  const giveUp = button(page, 'Give up for now');
+  await start(page);
+  await stage(page, 5).waitFor();
+  await typeAnswer(page, first[0][1]);
+  await feedback(page, 'Correct', first[0][1]);
+  await advance(page);
+  await stage(page, 4).waitFor();
+  await typeAnswer(page, 'Westminster');
+  await feedback(page, 'Not quite', first[1][1]);
+  const before = await saved(page, 'name');
+
+  await visible(giveUp, 'New-card feedback must offer Give up for now');
+  assert.ok(await stage(page, 4).evaluate((el, label) =>
+    [...(el.parentElement?.querySelectorAll('button') ?? [])].some(control => control.textContent === label),
+  'Give up for now'), 'Give up for now must be beside the new-card count');
+  await giveUp.click();
+  const learn = button(page, 'Learn 5 more');
+  await visible(learn, 'Ending new cards must return to the Learn more screen');
+  await focused(learn);
+  const after = await saved(page, 'name');
+  assert.deepEqual(after, {
+    cards: { [firstCodes[0]]: before.cards[firstCodes[0]], [firstCodes[1]]: before.cards[firstCodes[1]] },
+    reviewLog: before.reviewLog,
+  });
+  assert.deepEqual(after.reviewLog, [today.instant, today.instant]);
+  assert.equal(await giveUp.count(), 0);
+  const stopped = await stored(page, 'name');
+  assert.ok(stopped);
+  assert.deepEqual(JSON.parse(stopped).reviewCountries, { 0: firstCodes[0], 1: firstCodes[1] });
+
+  await page.reload();
+  await visible(learn, 'Reload must not resume the abandoned batch');
+  assert.equal(await giveUp.count(), 0);
+  assert.equal(await stored(page, 'name'), stopped);
+  await page.keyboard.press('Enter');
+  await stage(page, 5).waitFor();
+  await highlight(page, 'target', firstCodes[2]);
+  assert.deepEqual(Object.keys((await saved(page, 'name')).cards), [...firstCodes, ...secondCodes.slice(0, 2)]);
+});
+
+test('Find it: Give up for now on a map preview leaves due reviews and the other mode intact', async t => {
+  const page = await open(t, { context: { ...phone, viewport: { width: 320, height: 680 } } });
+  const giveUp = button(page, 'Give up for now');
+  await start(page, 'tap');
+  await stage(page, 5).waitFor();
+  const nameBefore = await stored(page, 'name');
+  await setMode(page, 'find', 'tap');
+  await start(page, 'tap');
+  const [firstCode, firstName] = second[0];
+  await findPrompt(page, firstName);
+  await button(page, 'Don’t know').tap();
+  await heading(page, `Skipped: ${firstName}`).waitFor();
+  await visible(giveUp, 'New-card Find it feedback must also allow ending the batch');
+  await next(page).tap();
+  await findPrompt(page, second[1][1]);
+
+  const before = await saved(page, 'find');
+  await pick(page, 'westminster', 'tap');
+  await canConfirm(page);
+  const due = new Date(before.cards[firstCode].due);
+  await page.clock.setFixedTime(due);
+  await giveUp.tap();
+  await page.getByText('Review · 1 due', { exact: true }).waitFor();
+  await findPrompt(page, firstName);
+  await noSelection(page);
+  assert.equal(await giveUp.count(), 0, 'The stop action must not appear on reviews');
+  assert.deepEqual(await saved(page, 'find'), { cards: { [firstCode]: before.cards[firstCode] }, reviewLog: [today.instant] });
+  assert.equal(await stored(page, 'name'), nameBefore);
+  const findStopped = await stored(page, 'find');
+
+  await setMode(page, 'name', 'tap');
+  await stage(page, 5).waitFor();
+  await highlight(page, 'target', firstCodes[0]);
+  await setMode(page, 'find', 'tap');
+  await page.reload();
+  await page.getByText('Review · 1 due', { exact: true }).waitFor();
+  assert.equal(await stored(page, 'find'), findStopped);
+  await pick(page, firstCode, 'tap');
+  await (await canConfirm(page)).tap();
+  await feedback(page, 'Correct', firstName);
+  assert.equal(await giveUp.count(), 0, 'The stop action must not appear on review feedback');
+  await next(page).tap();
+  await visible(button(page, 'Learn 5 more'), 'Completing the due review must not resume the abandoned batch');
+});
+
 test('Name it keyboard: partial answer, arrow override, Escape and fresh Enter to advance', async t => {
   const page = await open(t);
   await start(page);

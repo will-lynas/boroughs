@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { chromium, type Browser, type Page } from 'playwright-core';
 import { createEmptyCard, fsrs, Rating } from 'ts-fsrs';
+import { isRecord } from '../src/engine.ts';
 
 const origin = 'https://boroughs.test/';
 const key = (mode = 'name') => `borough-trainer:progress:v1:${mode}`;
@@ -80,6 +81,34 @@ for (const mode of ['name', 'find']) for (const interrupt of ['reload', 'close']
     assert.equal(await stored(page, mode), raw);
   });
 }
+
+test('a pending Give up for now survives reload without advancing or writing a grade', async t => {
+  const page = await open(t);
+  await page.clock.setFixedTime(new Date('2026-05-03T12:00:00Z'));
+  await button(page, 'Learn 5 boroughs').click();
+  await button(page, 'Don’t know').click();
+  await page.getByRole('heading', { name: 'Skipped: Barking and Dagenham', exact: true }).waitFor();
+  const before = await stored(page);
+  assert.ok(before);
+  const holder = await hold(page, 'name');
+  const giveUp = button(page, 'Give up for now');
+  await giveUp.click();
+  await button(page, 'Next').click();
+  assert.equal(await page.locator('#trainer').getAttribute('data-screen'), 'feedback');
+  assert.equal(await stored(page), before);
+  await page.reload();
+  await holder.waitForFunction(async k => (await navigator.locks.query()).pending?.some(lock => lock.name === k), key());
+  await holder.close();
+  await button(page, 'Learn 5 more').waitFor();
+  const raw = await stored(page);
+  assert.ok(raw);
+  const previous: unknown = JSON.parse(before);
+  assert.ok(isRecord(previous) && isRecord(previous.cards));
+  const { cards, ...metadata } = previous;
+  assert.ok(cards['barking-and-dagenham']);
+  assert.deepEqual(JSON.parse(raw), { ...metadata, cards: { 'barking-and-dagenham': cards['barking-and-dagenham'] } });
+  assert.equal(await page.evaluate(() => Object.keys(localStorage).filter(k => k.startsWith('borough-trainer:pending:')).length), 0);
+});
 
 test('a pending v1 grade from the old scheduler replays exactly without prompting early', async t => {
   const page = await open(t);

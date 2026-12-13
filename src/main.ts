@@ -1,6 +1,6 @@
 import { counties, resolveCounty, searchCounties } from './counties.ts';
 import type { County } from './counties.ts';
-import { addFive, getDue, learningOrder, loadMode, loadProgress, nextDue, prepareProgressSave, recordAttempt, recoverProgress, saveMode } from './engine.ts';
+import { addFive, endNewBatch, getDue, learningOrder, loadMode, loadProgress, nextDue, prepareProgressSave, recordAttempt, recoverProgress, saveMode } from './engine.ts';
 import type { Mode, Progress } from './engine.ts';
 import { createMap } from './map.ts';
 import type { MapView } from './map.ts';
@@ -12,7 +12,8 @@ const byCode = new Map(counties.map(county => [county.code, county]));
 const countyCodes = new Set(byCode.keys());
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 
-type Question = { county: County; stage: string };
+type Stage = { kind: 'new' | 'review'; count: number };
+type Question = { county: County; stage: Stage };
 type Outcome = 'correct' | 'incorrect' | 'skipped';
 type Recall = { kind: 'recall'; question: Question; view?: MapView };
 type Feedback = { kind: 'feedback'; question: Question; outcome: Outcome; guess: County | undefined; view: MapView };
@@ -93,9 +94,19 @@ function retainView() {
   if (screen?.kind === 'recall' && recallMap) screen.view = recallMap.getView();
 }
 
-function renderStage(stage: string) {
+function renderStage({ kind, count }: Stage) {
   const row = element('div', '', 'stage-row');
-  row.append(element('p', stage, 'stage'));
+  row.append(element('p', kind === 'new' ? `New · ${count} remaining` : `Review · ${count} due`, 'stage'));
+  if (kind === 'new') {
+    const stop = button('Give up for now', () => {
+      const { progress, saving } = current();
+      if (!stop.isConnected || !progress || saving) return;
+      const updated = endNewBatch(progress, countyCodes);
+      if (updated === progress) showNext();
+      else persist(progress, updated, owner => { delete owner.screen; });
+    }, 'secondary end-new-batch');
+    row.append(stop);
+  }
   const recentAnswers = current().recent;
   if (!recentAnswers.length) return row;
 
@@ -206,7 +217,7 @@ function showIdle(progress: Progress, focus: boolean, now: Date) {
 
 function showFeedback({ question, outcome, guess, view }: Feedback, focus: boolean) {
   const label = outcome === 'correct' ? 'Correct' : outcome === 'incorrect' ? 'Not quite' : 'Skipped';
-  const next = button('Next', () => showNext(), 'answer-action');
+  const next = button('Next', () => { if (!current().saving) showNext(); }, 'answer-action');
   const tray = mapTray({ target: question.county.code, ...(guess ? { guess: guess.code } : {}), view });
   const panel = element('div', '', 'answer-panel');
   const heading = mount('feedback', '', renderStage(question.stage), tray, panel);
@@ -472,7 +483,7 @@ function showNext(focus = true) {
     delete owner.screen;
     return showIdle(progress, focus, now);
   }
-  const stage = reviews.length ? `Review · ${reviews.length} due` : `New · ${due.length} remaining`;
+  const stage: Stage = reviews.length ? { kind: 'review', count: reviews.length } : { kind: 'new', count: due.length };
   owner.screen = { kind: 'recall', question: { county, stage } };
   showRecall(owner.screen, focus);
 }
