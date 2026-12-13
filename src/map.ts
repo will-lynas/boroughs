@@ -1,4 +1,5 @@
 import { shapes, viewBox } from './geometry.ts';
+import { thamesPath } from './thames.ts';
 
 export interface MapView {
   readonly scale: number;
@@ -59,7 +60,10 @@ export function createMap(options: MapOptions) {
       svgElement('circle', { class: `county-map__marker county-map__marker--${city === target ? 'target' : 'guess'}` }),
     );
   }
-  world.append(highlightLayer);
+  world.append(highlightLayer,
+    svgElement('path', { d: thamesPath, class: 'county-map__thames-casing', 'aria-hidden': 'true' }),
+    svgElement('path', { d: thamesPath, class: 'county-map__thames', 'aria-hidden': 'true' }),
+  );
   svg.append(world, markerLayer);
   element.append(svg);
 

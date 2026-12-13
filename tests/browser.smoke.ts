@@ -62,6 +62,102 @@ const row = (table: Locator, name: string) => table.getByRole('row').filter({
 test.before(setup);
 test.after(teardown);
 
+test('Thames is a single decorative stroke that follows the map without taking borough picks', async t => {
+  for (const context of [undefined, phone]) {
+    const page = await open(t, { context });
+    const input = context ? 'tap' : 'click';
+    const river = svg(page).locator('path.county-map__thames');
+    const inspect = async () => {
+      assert.equal(await river.count(), 1, 'Expected one Thames path');
+      return river.evaluate(node => {
+        if (!(node instanceof SVGPathElement)) throw new Error('Expected real SVG Thames geometry');
+        const { fill, stroke, strokeWidth, strokeDasharray, pointerEvents, vectorEffect } = getComputedStyle(node);
+        const path = node.getAttribute('d') ?? '';
+        return { fill, stroke, strokeWidth, strokeDasharray, pointerEvents, vectorEffect, path,
+          hidden: node.getAttribute('aria-hidden'), length: node.getTotalLength(), scale: node.getScreenCTM()?.a ?? 0 };
+      });
+    };
+
+    await start(page, input);
+    await recall(page);
+    const initial = await inspect();
+    assert.equal(initial.hidden, 'true');
+    assert.equal(initial.pointerEvents, 'none');
+    assert.equal(initial.fill, 'none');
+    assert.equal(initial.strokeDasharray, 'none');
+    assert.equal(initial.vectorEffect, 'non-scaling-stroke');
+    assert.ok(parseFloat(initial.strokeWidth) >= 2.5);
+    assert.notEqual(initial.stroke, await svg(page).locator('path[data-code]').first().evaluate(node => getComputedStyle(node).stroke));
+    assert.notEqual(initial.stroke, await svg(page).locator('.county-map__highlight--target').evaluate(node => getComputedStyle(node).fill));
+    assert.doesNotMatch(await svg(page).ariaSnapshot(), /Thames/i);
+    assert.equal(initial.path.match(/[Mm]/g)?.length, 1, 'The main channel is one continuous path');
+    assert.doesNotMatch(initial.path, /[Zz]/, 'The river must not close into a loop');
+    assert.ok(initial.length > 55 && initial.length < 85, 'Expected Greater London river length in km');
+    // British National Grid checkpoints from the OS data: Hampton, the Kingston bend,
+    // Richmond's interior, Westminster, Greenwich and the mouth of the Darent.
+    const checkpoints = [[512536, 168963], [516597, 167156], [517742, 173564],
+      [530477, 179905], [537712, 178088], [554504, 178269]];
+    const distances = await river.evaluate((node, positions) => {
+      if (!(node instanceof SVGPathElement)) throw new Error('Expected real SVG Thames geometry');
+      const length = node.getTotalLength();
+      const samples = Array.from({ length: Math.ceil(length / 0.05) + 1 }, (_, index) => node.getPointAtLength(index * 0.05));
+      return positions.map(([easting, northing]) => Math.min(...samples.map(({ x, y }) =>
+        Math.hypot(x - (easting - 75000) / 1000, y - (670000 - northing) / 1000))));
+    }, checkpoints);
+    assert.ok(distances.every(distance => distance < 0.09), `Thames must follow the verified reaches: ${distances}`);
+
+    const casing = svg(page).locator('path.county-map__thames-casing');
+    assert.equal(await casing.count(), 1, 'A fine casing keeps the river visible across the dark target');
+    assert.equal(await casing.getAttribute('d'), initial.path, 'The casing follows the same line, not a second course');
+    const edge = await casing.evaluate(node => {
+      const { strokeWidth, pointerEvents, vectorEffect } = getComputedStyle(node);
+      return { strokeWidth, pointerEvents, vectorEffect };
+    });
+    const extraWidth = parseFloat(edge.strokeWidth) - parseFloat(initial.strokeWidth);
+    assert.ok(extraWidth > 0 && extraWidth <= 1.5, 'The casing must be subtle');
+    assert.equal(edge.pointerEvents, 'none');
+    assert.equal(edge.vectorEffect, 'non-scaling-stroke');
+
+    await button(page, 'Zoom in')[input]();
+    const zoomed = await inspect();
+    assert.ok(zoomed.scale > initial.scale);
+    assert.equal(zoomed.path, initial.path);
+    assert.equal(zoomed.strokeWidth, initial.strokeWidth);
+    await button(page, 'Reset map view')[input]();
+    await setMode(page, 'find', input);
+    await start(page, input);
+    const find = await inspect();
+    assert.equal(find.path, initial.path);
+    assert.equal(find.pointerEvents, 'none');
+    const point = await river.evaluate(node => {
+      if (!(node instanceof SVGPathElement)) throw new Error('Expected a Thames path');
+      const matrix = node.getScreenCTM();
+      if (!matrix) throw new Error('Expected projected Thames geometry');
+      const controls = document.querySelector('.county-map__controls');
+      const rect = node.ownerSVGElement?.getBoundingClientRect();
+      for (let fraction = 0.1; fraction < 0.9; fraction += 0.01) {
+        const { x, y } = node.getPointAtLength(fraction * node.getTotalLength()).matrixTransform(matrix);
+        const top = document.elementFromPoint(x, y);
+        if (rect && x > rect.left + 5 && x < rect.right - 5 && y > rect.top + 5 && y < rect.bottom - 5 &&
+          !controls?.contains(top) && top?.matches('path[data-code]')) return { x, y };
+      }
+      return null;
+    });
+    assert.ok(point, 'A visible point on the stroke must resolve to a borough below');
+    const before = await stored(page, 'find');
+    if (context) await page.touchscreen.tap(point.x, point.y);
+    else await page.mouse.click(point.x, point.y);
+    await canConfirm(page);
+    assert.equal(await stored(page, 'find'), before, 'A pick must not grade');
+    await confirm(page)[input]();
+    await visible(next(page), 'Confirm still produces feedback');
+    const graded = await inspect();
+    assert.equal(graded.path, initial.path);
+    assert.equal(graded.pointerEvents, 'none');
+    assert.equal((await saved(page, 'find')).reviewLog.length, 1);
+  }
+});
+
 test('Boroughs contract: Borough map with 33 distinct areas and no answer labels', async t => {
   const page = await open(t);
   await visible(svg(page), 'Practice must expose the accessible Borough map');

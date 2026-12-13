@@ -70,6 +70,17 @@
   stroke-dasharray: 4 2;
 }
 
+.county-map__thames,
+.county-map__thames-casing {
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+  pointer-events: none;
+}
+.county-map__thames { stroke: #0985b5; stroke-width: 3.2; }
+.county-map__thames-casing { stroke: #f0f8fa; stroke-width: 4.5; }
+
 .county-map__marker { fill: none; }
 .county-map__marker--target { stroke: #184a61; stroke-width: 2; }
 .county-map__marker--guess { stroke: #8c323a; stroke-width: 2; stroke-dasharray: 3 2; }
